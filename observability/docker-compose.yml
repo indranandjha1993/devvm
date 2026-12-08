@@ -1,12 +1,16 @@
+# Image tags come from provision/versions.env — run through provision/obs.sh
+# (or `devvm upgrade obs`), not bare `docker compose`.
 services:
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:${PROMETHEUS_TAG:?set in provision/versions.env}
     container_name: prometheus
     restart: unless-stopped
     ports:
       - "9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # file_sd targets for apps registered with `devvm app add`
+      - ../config:/opt/dev-vm/config:ro
       - prometheus_data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
@@ -18,7 +22,7 @@ services:
       - "host.docker.internal:host-gateway"
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:${GRAFANA_TAG:?set in provision/versions.env}
     container_name: grafana
     restart: unless-stopped
     ports:
@@ -40,7 +44,7 @@ services:
       - tempo
 
   loki:
-    image: grafana/loki:latest
+    image: grafana/loki:${LOKI_TAG:?set in provision/versions.env}
     container_name: loki
     restart: unless-stopped
     ports:
@@ -52,7 +56,7 @@ services:
     mem_limit: 256m
 
   tempo:
-    image: grafana/tempo:2.6.1
+    image: grafana/tempo:${TEMPO_TAG:?set in provision/versions.env}
     container_name: tempo
     restart: unless-stopped
     ports:
@@ -66,7 +70,7 @@ services:
     mem_limit: 256m
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    image: gcr.io/cadvisor/cadvisor:${CADVISOR_TAG:?set in provision/versions.env}
     container_name: cadvisor
     restart: unless-stopped
     ports:
@@ -79,7 +83,7 @@ services:
     mem_limit: 256m
 
   promtail:
-    image: grafana/promtail:latest
+    image: grafana/promtail:${PROMTAIL_TAG:?set in provision/versions.env}
     container_name: promtail
     restart: unless-stopped
     volumes:

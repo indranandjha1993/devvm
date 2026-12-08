@@ -1,6 +1,8 @@
 #!/bin/bash
-# Verification script - runs inside the VM
+# Verification script - runs inside the VM (devvm verify)
 set -uo pipefail
+# shellcheck source=provision/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/provision/lib.sh"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -41,7 +43,9 @@ check_version() {
 check_port() {
     local name="$1"
     local port="$2"
-    if ss -tlnp 2>/dev/null | grep -q ":${port} " || netstat -tlnp 2>/dev/null | grep -q ":${port} "; then
+    local listening
+    listening="$(ss -tln 2>/dev/null || netstat -tln 2>/dev/null)"
+    if [[ "$listening" == *":${port} "* ]]; then
         echo -e "  ${GREEN}✓${NC} $name (port $port)"
         ((PASS++))
     else
@@ -81,7 +85,7 @@ check_version "Go"      "go version"
 check_version "Java"    "java --version"
 
 # Rust is installed for user, not root
-DEFAULT_USER="${SUDO_USER:-$(logname 2>/dev/null || echo indranandjha)}"
+DEFAULT_USER="$DEVVM_USER"
 RUST_VER=$(sudo -u "$DEFAULT_USER" bash -c 'source "$HOME/.cargo/env" 2>/dev/null; rustc --version' 2>/dev/null || echo "")
 if [ -n "$RUST_VER" ]; then
     echo -e "  ${GREEN}✓${NC} Rust: $RUST_VER"
@@ -106,6 +110,11 @@ check_service "redis-server"
 check_service "minio"
 check_service "docker"
 check_service "nginx"
+check_service "adminer"
+check_service "shortgen-renderer"
+for exporter in node-exporter mysqld-exporter postgres-exporter redis-exporter; do
+    check_service "$exporter"
+done
 
 echo ""
 echo -e "${BOLD}Database Ports:${NC}"
@@ -119,7 +128,7 @@ check      "MinIO live"     "curl -fs http://127.0.0.1:9000/minio/health/live"
 
 echo ""
 echo -e "${BOLD}Observability (Docker):${NC}"
-for container in grafana prometheus loki tempo promtail; do
+for container in grafana prometheus loki tempo promtail cadvisor; do
     status=$(docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo "not found")
     if [ "$status" = "running" ]; then
         echo -e "  ${GREEN}✓${NC} $container (running)"

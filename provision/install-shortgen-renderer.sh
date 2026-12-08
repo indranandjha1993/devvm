@@ -36,7 +36,7 @@ fi
 fc-cache -f "${FONT_DIR}" >/dev/null 2>&1 || true
 fc-cache -f >/dev/null 2>&1 || true
 # fc-match is what libass resolves with — the reliable "is Oswald usable?" check.
-if fc-match Oswald 2>/dev/null | grep -qi oswald; then
+if [[ "$(fc-match Oswald 2>/dev/null || true)" == *[Oo]swald* ]]; then
     echo "Oswald font: OK"
 else
     echo "WARN: Oswald not registered — captions will use the default sans"

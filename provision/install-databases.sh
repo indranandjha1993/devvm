@@ -1,81 +1,65 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Configure MySQL, PostgreSQL and Redis (installed by cloud-init from apt) for
+# dev use, then Adminer and MinIO.
+#
+# Safe on a live VM: a service is restarted only when this script actually
+# changed its config, and existing users, databases and data are never dropped.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 echo "==> Configuring databases..."
 
 # --- MySQL ---
-echo "--- Configuring MySQL ---"
+echo "--- MySQL ---"
 systemctl start mysql || true
-
-# Bind to all interfaces
-if ! grep -q "^bind-address.*0.0.0.0" /etc/mysql/mysql.conf.d/mysqld.cnf 2>/dev/null; then
-    sed -i 's/^bind-address.*/bind-address = 0.0.0.0/' /etc/mysql/mysql.conf.d/mysqld.cnf 2>/dev/null || true
+MYSQL_CNF="/etc/mysql/mysql.conf.d/mysqld.cnf"
+if [ -f "$MYSQL_CNF" ] && grep -q "^bind-address" "$MYSQL_CNF" \
+    && ! grep -Eq "^bind-address[[:space:]]*=[[:space:]]*0\.0\.0\.0" "$MYSQL_CNF"; then
+    sed -i 's/^bind-address.*/bind-address = 0.0.0.0/' "$MYSQL_CNF"
+    systemctl restart mysql || true
 fi
 
-systemctl restart mysql || true
-
-# Create dev user and database
 mysql -u root << 'MYSQL_EOF' 2>/dev/null || true
 CREATE DATABASE IF NOT EXISTS devdb;
 CREATE USER IF NOT EXISTS 'dev'@'%' IDENTIFIED BY 'dev';
 GRANT ALL PRIVILEGES ON *.* TO 'dev'@'%' WITH GRANT OPTION;
 FLUSH PRIVILEGES;
 MYSQL_EOF
-
-echo "MySQL: configured (dev/dev on port 3306)"
+echo "MySQL: $(mysql --version | awk '{ print $3 }' | cut -d- -f1) on :3306 (dev/dev)"
 
 # --- PostgreSQL ---
-echo "--- Configuring PostgreSQL ---"
+echo "--- PostgreSQL ---"
 systemctl start postgresql || true
-
-PG_VERSION=$(ls /etc/postgresql/ 2>/dev/null | head -1 || echo "16")
+PG_VERSION="$(ls /etc/postgresql/ 2>/dev/null | sort -V | tail -1)"
 PG_CONF="/etc/postgresql/${PG_VERSION}/main"
+pg_changed=0
 
-# Listen on all interfaces
-if [ -f "${PG_CONF}/postgresql.conf" ]; then
-    sed -i "s/#listen_addresses = 'localhost'/listen_addresses = '*'/" "${PG_CONF}/postgresql.conf"
+if [ -f "${PG_CONF}/postgresql.conf" ] && grep -q "^#listen_addresses = 'localhost'" "${PG_CONF}/postgresql.conf"; then
+    sed -i "s/^#listen_addresses = 'localhost'/listen_addresses = '*'/" "${PG_CONF}/postgresql.conf"
+    pg_changed=1
 fi
-
-# Allow remote connections with password
-if [ -f "${PG_CONF}/pg_hba.conf" ]; then
-    if ! grep -q "host.*all.*all.*0.0.0.0/0.*md5" "${PG_CONF}/pg_hba.conf"; then
-        echo "host all all 0.0.0.0/0 md5" >> "${PG_CONF}/pg_hba.conf"
-    fi
+if [ -f "${PG_CONF}/pg_hba.conf" ] && ! grep -Eq "^host[[:space:]]+all[[:space:]]+all[[:space:]]+0\.0\.0\.0/0" "${PG_CONF}/pg_hba.conf"; then
+    echo "host all all 0.0.0.0/0 md5" >> "${PG_CONF}/pg_hba.conf"
+    pg_changed=1
 fi
+[ "$pg_changed" = "1" ] && { systemctl restart postgresql || true; }
 
-systemctl restart postgresql || true
-
-# Create dev user and database
 sudo -u postgres psql -c "CREATE USER dev WITH PASSWORD 'dev' SUPERUSER;" 2>/dev/null || true
 sudo -u postgres psql -c "CREATE DATABASE devdb OWNER dev;" 2>/dev/null || true
-
-echo "PostgreSQL: configured (dev/dev on port 5432, db: devdb)"
+echo "PostgreSQL: ${PG_VERSION} on :5432 (dev/dev, db: devdb)"
 
 # --- Redis ---
-echo "--- Configuring Redis ---"
+echo "--- Redis ---"
 REDIS_CONF="/etc/redis/redis.conf"
-if [ -f "$REDIS_CONF" ]; then
+if [ -f "$REDIS_CONF" ] && { grep -q "^bind 127.0.0.1" "$REDIS_CONF" || grep -q "^protected-mode yes" "$REDIS_CONF"; }; then
     sed -i 's/^bind 127.0.0.1.*/bind 0.0.0.0/' "$REDIS_CONF"
     sed -i 's/^protected-mode yes/protected-mode no/' "$REDIS_CONF"
+    systemctl restart redis-server || true
 fi
-systemctl restart redis-server || true
+systemctl start redis-server || true
+echo "Redis: on :6379"
 
-echo "Redis: configured (port 6379, no auth)"
-
-# --- Adminer ---
-echo "--- Installing Adminer ---"
-mkdir -p /opt/adminer
-if [ ! -f /opt/adminer/index.php ]; then
-    curl -fsSL --retry 3 -o /opt/adminer/index.php \
-        "https://github.com/vrana/adminer/releases/download/v4.8.1/adminer-4.8.1.php"
-fi
-
-echo "Adminer: installed at /opt/adminer"
-
-# --- MinIO ---
-echo "--- Configuring MinIO ---"
-if [ -f "$(dirname "$0")/install-minio.sh" ]; then
-    bash "$(dirname "$0")/install-minio.sh"
-fi
+bash "$DEVVM_ROOT/provision/install-adminer.sh"
+bash "$DEVVM_ROOT/provision/install-minio.sh"
 
 echo "==> All databases configured."

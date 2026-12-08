@@ -7,7 +7,6 @@ mkdir -p /opt/dev-vm/config
 
 # Seed/merge credentials.json. On fresh install creates the file; on upgrade
 # adds any missing service blocks without overwriting existing values.
-CRED_FILE=/opt/dev-vm/config/credentials.json
 python3 - <<'PY'
 import json, os
 

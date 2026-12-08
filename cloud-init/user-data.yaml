@@ -55,8 +55,6 @@ packages:
   - python3-dev
   - python3-pip
   - python3-full
-  # Java
-  - openjdk-21-jdk
   # Network
   - httpie
   - net-tools

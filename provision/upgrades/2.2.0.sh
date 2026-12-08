@@ -14,7 +14,7 @@ bash /opt/dev-vm/provision/install-minio.sh
 # 3. Live-reload Prometheus to pick up new minio scrape target.
 #    --web.enable-lifecycle is set in observability/docker-compose.yml,
 #    so HTTP POST /-/reload works without restarting the container.
-if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^prometheus$'; then
+if [ -n "$(docker ps -q -f 'name=^prometheus$' 2>/dev/null)" ]; then
     if curl -fsSX POST http://127.0.0.1:9090/-/reload >/dev/null 2>&1; then
         echo "Prometheus config reloaded"
     else
