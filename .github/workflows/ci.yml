@@ -9,6 +9,7 @@ jobs:
   check:
     # macOS: the CLI must run on the stock bash 3.2. Ubuntu: what the VM runs.
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}

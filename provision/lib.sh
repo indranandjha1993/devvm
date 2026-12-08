@@ -16,6 +16,8 @@ set -a
 [ -f "$DEVVM_VERSIONS_LOCAL" ] && . "$DEVVM_VERSIONS_LOCAL"
 set +a
 
+# Exported: these are read by the scripts that source this file.
+export DEVVM_ARCH
 DEVVM_ARCH="$(dpkg --print-architecture)"
 
 # The login user OrbStack mirrors from the Mac (first regular account).
@@ -26,8 +28,8 @@ _devvm_user() {
     fi
     getent passwd | awk -F: '$3 >= 500 && $3 < 60000 && $6 ~ /^\/home\// && !seen++ { print $1 }'
 }
+export DEVVM_USER
 DEVVM_USER="$(_devvm_user)"
-DEVVM_USER_HOME="$(getent passwd "$DEVVM_USER" | cut -d: -f6)"
 
 # apt without prompts, and without needrestart bouncing unrelated services
 # (postgres, minio, ...) when a shared library changes.
