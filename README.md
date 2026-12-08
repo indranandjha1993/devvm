@@ -1,17 +1,21 @@
 # DevVM
 
-Your entire dev infrastructure in one command. An Ubuntu VM on [OrbStack](https://orbstack.dev) with six language stacks, three databases, Grafana observability, and app hosting with Nginx — all managed through `devvm`.
+[![CI](https://github.com/indranandjha1993/devvm/actions/workflows/ci.yml/badge.svg)](https://github.com/indranandjha1993/devvm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/tag/indranandjha1993/devvm?label=release)](https://github.com/indranandjha1993/devvm/tags)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+Your entire dev infrastructure in one command. An Ubuntu VM on [OrbStack](https://orbstack.dev) with six language stacks, MySQL, PostgreSQL, Redis and S3-compatible storage, Grafana observability, and app hosting with Nginx — all managed through `devvm`.
 
 ## Quick Start
 
 ```bash
 brew tap indranandjha1993/tap && brew install devvm   # or: git clone + sudo make install
 
-devvm init       # creates VM, installs everything (~5 min)
+devvm init       # creates VM, installs everything (10–15 min)
 devvm status     # see what's running
 ```
 
-Done. You now have Node.js, Python, PHP, Go, Rust, Java, MySQL, PostgreSQL, Redis, Grafana, Prometheus, and Nginx ready to go.
+Done. You now have Node.js, Python, PHP, Go, Rust, Java, MySQL, PostgreSQL, Redis, MinIO, Grafana, Prometheus, and Nginx ready to go.
 
 ## Host an App
 
@@ -99,6 +103,7 @@ devvm app remove mysite
 devvm db mysql                 # Connect to MySQL
 devvm db psql                  # Connect to PostgreSQL
 devvm db redis                 # Connect to Redis
+devvm db minio ls local        # MinIO client (mc)
 
 # Credentials
 devvm creds                    # View all (masked)
@@ -119,7 +124,7 @@ devvm status                   # Show everything
 devvm verify                   # Health check
 ```
 
-**Stacks**: `mysql`, `postgres`, `redis`, `minio`, `nginx`, `grafana`, `prometheus`, `loki`, `tempo`, `promtail`, `cadvisor`, `obs`, or any app name.
+**Stacks**: `mysql`, `postgres`, `redis`, `minio`, `nginx`, `adminer`, `renderer`, `grafana`, `prometheus`, `loki`, `tempo`, `promtail`, `cadvisor`, `obs`, or any app name.
 
 ---
 
@@ -128,7 +133,7 @@ devvm verify                   # Health check
 | Guide | What it covers |
 |-------|---------------|
 | [Languages](docs/languages.md) | Node.js, Python, PHP, Go, Rust, Java — versions, tools, usage |
-| [Databases](docs/databases.md) | MySQL, PostgreSQL, Redis — connect, manage, credentials |
+| [Databases](docs/databases.md) | MySQL, PostgreSQL, Redis, MinIO — connect, manage, credentials, backups |
 | [Observability](docs/observability.md) | Grafana, Prometheus, Loki, Tempo — dashboards, metrics, logs, traces |
 | [App Hosting](docs/apps.md) | Register, scaffold, and manage apps with Nginx |
 | [Debugging](docs/debugging.md) | Remote debuggers for all languages with VS Code |
@@ -161,6 +166,10 @@ devvm reset                  # Full rebuild (last resort)
 orb doctor                   # Check OrbStack health
 ```
 
+## Contributing
+
+Issues and pull requests are welcome. Run `make lint test` before opening one; to try a change without touching your own VM, use a throwaway one: `DEVVM_VM=scratch ./cli/dev init`. Adding a stack is described in [docs/upgrading.md](docs/upgrading.md#adding-or-changing-a-stack).
+
 ## License
 
-MIT
+[MIT](LICENSE)

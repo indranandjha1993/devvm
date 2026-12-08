@@ -1423,7 +1423,7 @@ ${B}USAGE${N}
   devvm <command> [target]
 
 ${B}MACHINE${N}
-  init                     Create VM and install everything (~5 min)
+  init                     Create VM and install everything (10–15 min)
   upgrade                  Sync VM with this devvm version (non-destructive)
   upgrade <component>      Bring one component to the version in versions.env
   versions                 Pinned vs installed versions
