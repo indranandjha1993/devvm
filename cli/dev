@@ -3,13 +3,17 @@
 # https://github.com/indranandjha1993/devvm
 set -euo pipefail
 
-readonly VERSION="2.3.1"
-readonly VM_NAME="dev"
+readonly VERSION="2.4.0"
+readonly VM_NAME="${DEVVM_VM:-dev}"   # DEVVM_VM=scratch devvm init → a throwaway VM for testing
 readonly VM_TARGET="/opt/dev-vm"
 readonly VM_CONFIG="$VM_TARGET/config"
 readonly VM_VERSION_FILE="$VM_TARGET/.devvm-version"
 readonly OBS_COMPOSE="$VM_TARGET/observability/docker-compose.yml"
-readonly HOST="dev.orb.local"
+readonly HOST="${VM_NAME}.orb.local"
+# fnm keeps this symlink on the default Node, so it survives Node upgrades.
+readonly NODE_BIN="/usr/local/share/fnm/aliases/default/bin"
+# Optional per-machine version pins, layered over provision/versions.env.
+readonly VERSIONS_OVERRIDE="${DEVVM_VERSIONS:-$HOME/.config/devvm/versions.env}"
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 
@@ -27,14 +31,16 @@ info() { echo -e "${C}$*${N}"; }
 ok()   { echo -e "${G}$*${N}"; }
 warn() { echo -e "${Y}$*${N}"; }
 
-vm_exists() { orb list 2>/dev/null | grep -q "$VM_NAME"; }
-vm_running() { orb list 2>/dev/null | grep -q "$VM_NAME.*running"; }
+# Exact name match — a VM called "dev" must not match "devtest".
+vm_exists()  { orb list 2>/dev/null | awk -v n="$VM_NAME" '$1 == n { f = 1 } END { exit !f }'; }
+vm_running() { orb list 2>/dev/null | awk -v n="$VM_NAME" '$1 == n && $2 == "running" { f = 1 } END { exit !f }'; }
 
 ensure_orb() {
   command -v orb &>/dev/null || die "OrbStack is not installed. Get it at https://orbstack.dev"
 }
 
 ensure_exists() {
+  ensure_orb
   vm_exists || die "VM '$VM_NAME' does not exist. Run 'devvm init' first."
 }
 
@@ -50,21 +56,40 @@ ensure_running() {
 vm()      { orb -m "$VM_NAME" "$@"; }
 vm_sudo() { orb -m "$VM_NAME" sudo "$@"; }
 
-# Resolve where provision/, observability/, systemd/ live on the host.
-# Order: working tree → $DEVVM_HOME → ~/.devvm → brew prefix.
+# Directory holding this script, with symlinks resolved. Homebrew and
+# `make link` both install devvm as a symlink.
+_script_dir() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+# Where provision/, observability/, systemd/, cloud-init/ live on the Mac.
+# Order: $DEVVM_HOME → git checkout (cli/..) → installed share dir (brew and
+# `make install` both use <prefix>/share/devvm) → ~/.devvm.
 _resolve_root() {
-  local sd
-  sd="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  local c
-  for c in \
-    "$sd/.." \
-    "${DEVVM_HOME:-}" \
-    "$HOME/.devvm" \
-    "$(brew --prefix devvm 2>/dev/null)/share/devvm" \
-    "$(brew --prefix 2>/dev/null)/share/devvm"; do
-    [[ -n "$c" && -d "$c/provision" ]] && { echo "$c"; return 0; }
+  local sd c
+  sd="$(_script_dir)"
+  for c in "${DEVVM_HOME:-}" "$sd/.." "$sd/../share/devvm" "$HOME/.devvm"; do
+    [[ -n "$c" && -d "$c/provision" ]] && { (cd "$c" && pwd); return 0; }
   done
   return 1
+}
+
+# _pinned KEY — value from versions.env on the Mac, per-machine override on top.
+_pinned() {
+  local key="$1" root f v val=""
+  root=$(_resolve_root) || return 0
+  for f in "$root/provision/versions.env" "$VERSIONS_OVERRIDE"; do
+    [[ -f "$f" ]] || continue
+    v=$(sed -n "s/^${key}=//p" "$f" | tail -1)
+    [[ -n "$v" ]] && val="$v"
+  done
+  printf '%s' "$val"
 }
 
 _vm_version() {
@@ -89,34 +114,39 @@ _check_drift() {
   fi
 }
 
-# Push host project_root files into the VM under $VM_TARGET.
-# Touches scripts/configs only — never user data dirs (mysql/pg/redis/minio).
+# Push provision/, observability/, systemd/ and verify.sh into the VM under
+# $VM_TARGET. Scripts and configs only — never config/ (credentials, apps) and
+# never a data directory.
 _push_files() {
-  local project_root="$1"
-
-  vm_sudo mkdir -p "$VM_TARGET"
-  vm_sudo chmod 777 "$VM_TARGET"
-
-  for dir in provision observability systemd; do
-    [[ -d "$project_root/$dir" ]] || continue
-    while IFS= read -r f <&3; do
-      local rel="${f#$project_root/$dir/}"
-      local rdir
-      rdir="$(dirname "$rel")"
-      vm_sudo mkdir -p "$VM_TARGET/$dir/$rdir"
-      vm_sudo bash -c "cat > $VM_TARGET/$dir/$rel" < "$f"
-    done 3< <(find "$project_root/$dir" -type f 2>/dev/null)
+  local project_root="$1" items=() d
+  for d in provision observability systemd verify.sh; do
+    [[ -e "$project_root/$d" ]] && items+=("$d")
   done
-  [[ -f "$project_root/verify.sh" ]] && vm_sudo bash -c "cat > $VM_TARGET/verify.sh" < "$project_root/verify.sh"
 
-  vm_sudo chown -R root:root "$VM_TARGET" 2>/dev/null || true
-  vm_sudo find "$VM_TARGET" -name "*.sh" -exec chmod +x {} \; 2>/dev/null || true
+  vm_sudo mkdir -p "$VM_TARGET/config"
+  COPYFILE_DISABLE=1 tar -C "$project_root" --no-xattrs --format ustar -cf - "${items[@]}" \
+    | vm_sudo tar -C "$VM_TARGET" --no-same-owner -xf - \
+    || die "Could not copy files into the VM."
+
+  # Per-machine pins from the Mac, if any (see provision/versions.env).
+  if [[ -f "$VERSIONS_OVERRIDE" ]]; then
+    if grep -Evq '^[[:space:]]*(#.*)?$|^[A-Z][A-Z0-9_]*=[A-Za-z0-9._:-]*$' "$VERSIONS_OVERRIDE"; then
+      die "$VERSIONS_OVERRIDE: only KEY=value lines and # comments are allowed."
+    fi
+    vm_sudo tee "$VM_CONFIG/versions.local.env" >/dev/null < "$VERSIONS_OVERRIDE"
+  else
+    vm_sudo rm -f "$VM_CONFIG/versions.local.env"
+  fi
+
+  vm_sudo chmod 755 "$VM_TARGET"
+  vm_sudo find "$VM_TARGET/provision" "$VM_TARGET/verify.sh" -name "*.sh" -exec chmod +x {} + 2>/dev/null || true
 }
 
 svc_status() {
   local name="$1"
   local status
-  status=$(vm_sudo systemctl is-active "$name" 2>/dev/null) || status="inactive"
+  # </dev/null: orb would otherwise swallow the stdin of a surrounding read loop
+  status=$(vm_sudo systemctl is-active "$name" 2>/dev/null </dev/null) || status="inactive"
   echo "$status"
 }
 
@@ -147,13 +177,14 @@ _resolve_stack() {
     promtail)       echo "ctr:promtail" ;;
     cadvisor)       echo "ctr:cadvisor" ;;
     minio|s3)       echo "svc:minio" ;;
+    renderer|shortgen-renderer) echo "svc:shortgen-renderer" ;;
     obs|observability) echo "obs" ;;
     app-*)          echo "svc:$name" ;;
     *)
       # Check if it's a registered app
       local apps_json app_type
       apps_json=$(vm_sudo cat "$VM_CONFIG/apps.json" 2>/dev/null) || apps_json='{}'
-      app_type=$(echo "$apps_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('apps',{}).get('$name',{}).get('type',''))" 2>/dev/null) || app_type=""
+      app_type=$(printf '%s' "$apps_json" | _json_get "" apps "$name" type 2>/dev/null) || app_type=""
       if [[ -n "$app_type" ]]; then
         if [[ "$app_type" == "static" ]]; then
           echo "static:$name"  # static apps are Nginx-only, no systemd
@@ -167,12 +198,24 @@ _resolve_stack() {
   esac
 }
 
-_start_obs() {
-  vm_sudo docker compose -f "$OBS_COMPOSE" up -d 2>/dev/null || true
+# Observability runs through provision/obs.sh so image tags come from
+# versions.env. A VM still on pre-2.4 files has no obs.sh yet; use the compose
+# file directly until `devvm upgrade` has run.
+_obs() {
+  if vm_sudo test -f "$VM_TARGET/provision/obs.sh" 2>/dev/null; then
+    vm_sudo bash "$VM_TARGET/provision/obs.sh" "$@"
+  else
+    vm_sudo docker compose -f "$OBS_COMPOSE" "$@"
+  fi
 }
 
+_start_obs() {
+  _obs up -d >/dev/null 2>&1 || warn "Observability stack did not start. Check: devvm logs obs"
+}
+
+# stop, not down: the containers stay, so Docker brings them back after a reboot.
 _stop_obs() {
-  vm_sudo docker compose -f "$OBS_COMPOSE" down 2>/dev/null || true
+  _obs stop >/dev/null 2>&1 || true
 }
 
 # ── Machine Lifecycle ─────────────────────────────────────────────────────────
@@ -190,26 +233,20 @@ cmd_init() {
   fi
 
   # Locate cloud-init config
-  local ci_file=""
-  if [[ -n "$config" && -f "$config" ]]; then
+  local ci_file="" root=""
+  if [[ -n "$config" ]]; then
+    [[ -f "$config" ]] || die "cloud-init file not found: $config"
     ci_file="$config"
   else
-    local script_dir
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    for candidate in \
-      "$script_dir/../cloud-init/user-data.yaml" \
-      "${DEVVM_HOME:-$HOME/.devvm}/cloud-init/user-data.yaml"; do
-      [[ -f "$candidate" ]] && ci_file="$candidate" && break
-    done
+    root=$(_resolve_root) || die "devvm support files not found. Set DEVVM_HOME or reinstall devvm."
+    ci_file="$root/cloud-init/user-data.yaml"
+    [[ -f "$ci_file" ]] || die "Missing $ci_file — reinstall devvm."
   fi
 
-  info "Creating Ubuntu VM '$VM_NAME'..."
-  if [[ -n "$ci_file" ]]; then
-    orb create ubuntu "$VM_NAME" -c "$ci_file"
-  else
-    warn "No cloud-init config found. Creating bare VM."
-    orb create ubuntu "$VM_NAME"
-  fi
+  local release
+  release=$(_pinned UBUNTU_RELEASE)
+  info "Creating Ubuntu ${release:-(default)} VM '$VM_NAME'..."
+  orb create "ubuntu${release:+:$release}" "$VM_NAME" -c "$ci_file"
 
   ok "VM created. Provisioning..."
   echo ""
@@ -230,41 +267,44 @@ _provision() {
   info "Pushing files to VM..."
   _push_files "$project_root"
 
-  info "[1/6] Installing languages..."
-  vm_sudo bash "$VM_TARGET/provision/install-languages.sh"
+  # Each step runs as its own command so output streams in real time.
+  # Order matters: config before databases (MinIO reads credentials.json),
+  # languages before databases (MinIO is built with Go).
+  local p="$VM_TARGET/provision"
 
-  info "[2/6] Configuring databases..."
-  vm_sudo bash "$VM_TARGET/provision/install-databases.sh"
+  info "[1/8] Installing languages..."
+  vm_sudo bash "$p/install-languages.sh"
 
-  info "[3/6] Configuring debugging..."
-  vm_sudo bash "$VM_TARGET/provision/configure-debugging.sh"
+  info "[2/8] Setting up config..."
+  vm_sudo bash "$p/setup-config.sh"
 
-  info "[4/6] Installing tools..."
-  vm_sudo bash "$VM_TARGET/provision/install-tools.sh"
+  info "[3/8] Configuring databases..."
+  vm_sudo bash "$p/install-databases.sh"
 
-  info "[5/6] Setting up config..."
-  vm_sudo bash "$VM_TARGET/provision/setup-config.sh"
+  info "[4/8] Configuring debugging..."
+  vm_sudo bash "$p/configure-debugging.sh"
 
-  info "[6/6] Installing Nginx..."
-  vm_sudo bash "$VM_TARGET/provision/install-nginx.sh"
+  info "[5/8] Installing tools..."
+  vm_sudo bash "$p/install-tools.sh"
 
-  info "Installing exporters..."
-  vm_sudo bash "$VM_TARGET/provision/install-exporters.sh" 2>/dev/null || warn "Exporters install had issues (may need retry)"
+  info "[6/8] Installing Nginx..."
+  vm_sudo bash "$p/install-nginx.sh"
 
-  info "Installing ShortGen render service..."
-  vm_sudo bash "$VM_TARGET/provision/install-shortgen-renderer.sh" 2>/dev/null || warn "ShortGen renderer install had issues (may need retry)"
+  info "[7/8] Installing exporters..."
+  vm_sudo bash "$p/install-exporters.sh" || warn "Exporters had issues. Retry: devvm upgrade exporters"
 
-  # Add user to docker group
-  vm_sudo usermod -aG docker "$(vm whoami 2>/dev/null || echo indranandjha)" 2>/dev/null || true
+  info "[8/8] Installing ShortGen render service..."
+  vm_sudo bash "$p/install-shortgen-renderer.sh" || warn "Renderer had issues. Retry: devvm upgrade renderer"
+
+  vm_sudo usermod -aG docker "$(vm whoami)" 2>/dev/null || true
 
   info "Enabling services..."
-  vm_sudo bash -c 'cp '"$VM_TARGET"'/systemd/*.service /etc/systemd/system/ 2>/dev/null; systemctl daemon-reload' || true
-  for svc in node-exporter adminer mysqld-exporter postgres-exporter redis-exporter; do
-    vm_sudo systemctl enable --now "$svc" 2>/dev/null || true
-  done
+  vm_sudo cp "$VM_TARGET/systemd/adminer.service" /etc/systemd/system/adminer.service
+  vm_sudo systemctl daemon-reload
+  vm_sudo systemctl enable --now adminer 2>/dev/null || true
 
   info "Starting observability..."
-  _start_obs
+  vm_sudo bash "$p/install-observability.sh" || warn "Observability had issues. Retry: devvm upgrade obs"
 
   _set_vm_version
 
@@ -356,7 +396,7 @@ cmd_restart() {
     static:*) vm_sudo systemctl reload nginx; ok "$target reloaded (Nginx)." ;;
     svc:*)    vm_sudo systemctl restart "${resolved#svc:}"; ok "$target restarted." ;;
     ctr:*)    vm_sudo docker restart "${resolved#ctr:}" 2>/dev/null; ok "$target restarted." ;;
-    obs)      vm_sudo docker compose -f "$OBS_COMPOSE" restart 2>/dev/null; ok "Observability restarted." ;;
+    obs)      _obs restart >/dev/null 2>&1; ok "Observability restarted." ;;
   esac
 }
 
@@ -372,7 +412,7 @@ cmd_logs() {
     static:*) vm_sudo tail -f /var/log/nginx/access.log ;;
     svc:*)    vm_sudo journalctl -u "${resolved#svc:}" --no-pager -f ;;
     ctr:*)    vm_sudo docker logs -f "${resolved#ctr:}" 2>&1 ;;
-    obs)      vm_sudo docker compose -f "$OBS_COMPOSE" logs -f --tail=50 ;;
+    obs)      _obs logs -f --tail=50 ;;
   esac
 }
 
@@ -420,8 +460,7 @@ cmd_reset() {
       ok "MinIO reset (user: dev/devdevdev). Note: existing buckets and data preserved."
       ;;
     obs)
-      _stop_obs
-      _start_obs
+      _obs restart >/dev/null 2>&1
       ok "Observability restarted."
       ;;
     svc:*)
@@ -523,10 +562,14 @@ cmd_status() {
     echo "$apps_json" | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
-for name in d.get('apps', {}):
-    print(name)
-" | while read -r aname; do
-      dot "$(svc_status "app-${aname}" 2>/dev/null)" "$aname"
+for name, info in d.get('apps', {}).items():
+    print(name, info.get('type', ''))
+" | while read -r aname atype; do
+      if [[ "$atype" == "static" ]]; then
+        dot active "$aname (static)"
+      else
+        dot "$(svc_status "app-${aname}" 2>/dev/null)" "$aname"
+      fi
     done
   fi
 
@@ -597,40 +640,58 @@ cmd_debug() {
   esac
 }
 
-# ── Databases ─────────────────────────────────────────────────────────────────
+# ── Databases ───────────────────────────────────────────────────────────────────
+
+# _json_get <default> <key>... — read a nested value from JSON on stdin.
+# Values travel as arguments, never spliced into code.
+_json_get() {
+  python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    d = {}
+for k in sys.argv[2:]:
+    d = d.get(k) if isinstance(d, dict) else None
+print(sys.argv[1] if d is None else d)' "$@"
+}
+
+# _cred <creds-json> <service> <field> <default>
+_cred() {
+  printf '%s' "$1" | _json_get "$4" "$2" "$3"
+}
 
 cmd_db() {
   ensure_running
   local db="${1:-}"
   shift 2>/dev/null || true
 
-  # Read credentials from config (fallback to defaults)
   local creds
-  creds=$(_creds_read 2>/dev/null) || creds='{}'
-  local my_user my_pass pg_user pg_pass pg_db
-  my_user=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('mysql',{}).get('user','dev'))" 2>/dev/null) || my_user="dev"
-  my_pass=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('mysql',{}).get('pass','dev'))" 2>/dev/null) || my_pass="dev"
-  pg_user=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('postgres',{}).get('user','dev'))" 2>/dev/null) || pg_user="dev"
-  pg_pass=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('postgres',{}).get('pass','dev'))" 2>/dev/null) || pg_pass="dev"
-  pg_db=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('postgres',{}).get('db','devdb'))" 2>/dev/null) || pg_db="devdb"
-  local mi_user mi_pass
-  mi_user=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('minio',{}).get('user','dev'))" 2>/dev/null) || mi_user="dev"
-  mi_pass=$(echo "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('minio',{}).get('pass','devdevdev'))" 2>/dev/null) || mi_pass="devdevdev"
+  creds=$(_creds_read) || creds='{}'
 
   case "$db" in
-    mysql)          vm mysql -u "$my_user" -p"$my_pass" "$@" ;;
-    psql|postgres)
-      local pg_args=""
-      for arg in "$@"; do pg_args="$pg_args $(printf '%q' "$arg")"; done
-      vm bash -c "PGPASSWORD='$pg_pass' psql -h 127.0.0.1 -U '$pg_user' '$pg_db' $pg_args"
+    mysql)
+      vm env MYSQL_PWD="$(_cred "$creds" mysql pass dev)" \
+        mysql -u "$(_cred "$creds" mysql user dev)" "$@"
       ;;
-    redis)          vm redis-cli "$@" ;;
+    psql|postgres)
+      vm env PGPASSWORD="$(_cred "$creds" postgres pass dev)" \
+        psql -h 127.0.0.1 -U "$(_cred "$creds" postgres user dev)" "$(_cred "$creds" postgres db devdb)" "$@"
+      ;;
+    redis)
+      local rpass
+      rpass=$(_cred "$creds" redis pass "")
+      if [[ -n "$rpass" ]]; then
+        vm env REDISCLI_AUTH="$rpass" redis-cli "$@"
+      else
+        vm redis-cli "$@"
+      fi
+      ;;
     minio|mc)
       # mc with an inline alias 'local' — doesn't touch ~/.mc/config.json
-      local mc_args=""
-      for arg in "$@"; do mc_args="$mc_args $(printf '%q' "$arg")"; done
-      [[ -z "$mc_args" ]] && mc_args=" --help"
-      vm bash -c "MC_HOST_local='http://$mi_user:$mi_pass@127.0.0.1:9000' mc $mc_args"
+      [[ $# -gt 0 ]] || set -- --help
+      vm env MC_HOST_local="http://$(_cred "$creds" minio user dev):$(_cred "$creds" minio pass devdevdev)@127.0.0.1:9000" \
+        mc "$@"
       ;;
     *)
       echo "Usage: devvm db <mysql|psql|redis|minio> [args...]"
@@ -638,24 +699,100 @@ cmd_db() {
   esac
 }
 
-# ── Credentials ───────────────────────────────────────────────────────────────
+# ── Credentials ─────────────────────────────────────────────────────────────────
+
+readonly CREDS_DEFAULTS='{"mysql":{"user":"dev","pass":"dev","host":"127.0.0.1","port":3306,"db":"devdb"},"postgres":{"user":"dev","pass":"dev","host":"127.0.0.1","port":5432,"db":"devdb"},"redis":{"pass":"","host":"127.0.0.1","port":6379},"grafana":{"user":"admin","pass":"admin","port":3000},"minio":{"user":"dev","pass":"devdevdev","host":"127.0.0.1","port":9000,"console":9001}}'
+readonly CREDS_SERVICES="mysql, postgres, redis, grafana, minio"
 
 _creds_read() {
-  vm_sudo python3 -c "
-import json, sys
-with open('$VM_CONFIG/credentials.json') as f:
-    print(json.dumps(json.load(f)))
-" 2>/dev/null
+  vm_sudo cat "$VM_CONFIG/credentials.json" 2>/dev/null
 }
 
 _creds_write() {
-  local json_str="$1"
-  vm_sudo python3 -c "
-import json
-data = json.loads('$json_str')
-with open('$VM_CONFIG/credentials.json', 'w') as f:
-    json.dump(data, f, indent=2)
-" 2>/dev/null
+  printf '%s' "$1" | python3 -m json.tool | vm_sudo tee "$VM_CONFIG/credentials.json" >/dev/null
+}
+
+# SQL identifiers (users, databases) are restricted rather than escaped.
+_valid_ident()  { [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]]; }
+# Values written into redis.conf and /etc/default/minio.
+_valid_secret() { [[ "$1" =~ ^[A-Za-z0-9._@%+=:,-]*$ ]]; }
+# String literals: MySQL treats backslash as an escape, PostgreSQL does not.
+# (sed, not ${var//}: quote handling in substitutions differs across bash versions.)
+_mysql_str() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/''/g"; }
+_pg_str()    { printf '%s' "$1" | sed -e "s/'/''/g"; }
+
+# Make the running service match what credentials.json says for <service>.
+_creds_apply() {
+  local svc="$1" creds="$2" u p db q
+  u=$(_cred "$creds" "$svc" user "")
+  p=$(_cred "$creds" "$svc" pass "")
+  db=$(_cred "$creds" "$svc" db "")
+
+  case "$svc" in
+    mysql)
+      _valid_ident "$u" || die "MySQL user must be letters, digits or underscores."
+      [[ -z "$db" ]] || _valid_ident "$db" || die "Database name must be letters, digits or underscores."
+      q=$(_mysql_str "$p")
+      {
+        echo "CREATE USER IF NOT EXISTS '$u'@'%' IDENTIFIED BY '$q';"
+        echo "ALTER USER '$u'@'%' IDENTIFIED BY '$q';"
+        echo "GRANT ALL PRIVILEGES ON *.* TO '$u'@'%' WITH GRANT OPTION;"
+        [[ -n "$db" ]] && echo "CREATE DATABASE IF NOT EXISTS \`$db\`;"
+        echo "FLUSH PRIVILEGES;"
+      } | vm_sudo mysql -u root || die "MySQL rejected the change."
+      ok "MySQL: user '$u' updated."
+      ;;
+    postgres)
+      _valid_ident "$u" || die "PostgreSQL user must be letters, digits or underscores."
+      [[ -z "$db" ]] || _valid_ident "$db" || die "Database name must be letters, digits or underscores."
+      q=$(_pg_str "$p")
+      {
+        echo "DO \$do\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$u') THEN CREATE ROLE \"$u\" LOGIN SUPERUSER; END IF; END \$do\$;"
+        echo "ALTER ROLE \"$u\" WITH LOGIN PASSWORD '$q';"
+        [[ -n "$db" ]] && echo "SELECT 'CREATE DATABASE \"$db\" OWNER \"$u\"' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '$db') \\gexec"
+      } | vm_sudo sudo -u postgres psql -q -v ON_ERROR_STOP=1 >/dev/null || die "PostgreSQL rejected the change."
+
+      # Keep the metrics exporter logging in with the same account.
+      local dsn
+      dsn=$(python3 -c 'import sys, urllib.parse as u
+user, pw, db = (u.quote(x, safe="") for x in sys.argv[1:4])
+print(f"postgresql://{user}:{pw}@localhost:5432/{db}?sslmode=disable")' "$u" "$p" "${db:-postgres}")
+      printf 'DATA_SOURCE_NAME="%s"\n' "$dsn" | vm_sudo tee /etc/default/postgres_exporter >/dev/null
+      vm_sudo chmod 600 /etc/default/postgres_exporter
+      vm_sudo systemctl try-restart postgres-exporter 2>/dev/null || true
+      ok "PostgreSQL: user '$u' updated."
+      ;;
+    redis)
+      _valid_secret "$p" || die "Redis password may only contain letters, digits and . _ @ % + = : , -"
+      if [[ -n "$p" ]]; then
+        vm_sudo sed -i -E "s|^#? ?requirepass( .*)?\$|requirepass $p|" /etc/redis/redis.conf
+      else
+        vm_sudo sed -i -E 's|^requirepass( .*)?$|# requirepass|' /etc/redis/redis.conf
+      fi
+      vm_sudo systemctl restart redis-server
+      if [[ -n "$p" ]]; then ok "Redis: password updated."; else ok "Redis: password removed."; fi
+      ;;
+    minio)
+      _valid_secret "$u" && _valid_secret "$p" || die "MinIO user/password may only contain letters, digits and . _ @ % + = : , -"
+      [[ ${#u} -ge 3 && ${#p} -ge 8 ]] || die "MinIO needs a user of 3+ and a password of 8+ characters."
+      vm_sudo sed -i \
+        -e "s|^MINIO_ROOT_USER=.*|MINIO_ROOT_USER=\"$u\"|" \
+        -e "s|^MINIO_ROOT_PASSWORD=.*|MINIO_ROOT_PASSWORD=\"$p\"|" /etc/default/minio
+      vm_sudo systemctl restart minio
+      ok "MinIO: credentials updated, service restarted (data untouched)."
+      ;;
+    grafana)
+      [[ -n "$p" ]] || die "Grafana needs a password."
+      if vm_sudo docker exec grafana grafana cli admin reset-admin-password "$p" >/dev/null 2>&1; then
+        ok "Grafana: admin password updated."
+      else
+        warn "Saved, but Grafana is not running — start it and re-run this command."
+      fi
+      ;;
+    *)
+      die "Unknown service: $svc (choose from: $CREDS_SERVICES)"
+      ;;
+  esac
 }
 
 cmd_creds() {
@@ -663,158 +800,88 @@ cmd_creds() {
   local action="${1:-list}"
   shift 2>/dev/null || true
 
+  local creds svc
   case "$action" in
     list)
-      local creds
-      creds=$(_creds_read) || die "Cannot read credentials. Run 'devvm provision' first."
+      creds=$(_creds_read) || die "Cannot read credentials. Run 'devvm upgrade --force' to recreate them."
       echo -e "${B}Credentials${N}"
       echo ""
-      echo "$creds" | python3 -c "
+      printf '%s' "$creds" | python3 -c '
 import json, sys
-c = json.load(sys.stdin)
-for name, info in c.items():
+for name, info in json.load(sys.stdin).items():
     parts = []
-    if 'user' in info: parts.append(f\"user={info['user']}\")
-    if 'pass' in info:
-        p = info['pass']
-        masked = p[:1] + '***' if p else '(none)'
-        parts.append(f\"pass={masked}\")
-    if 'db' in info: parts.append(f\"db={info['db']}\")
-    if 'port' in info: parts.append(f\"port={info['port']}\")
-    print(f'  {name:12s} {\"  \".join(parts)}')
-"
+    if "user" in info: parts.append("user=" + str(info["user"]))
+    if "pass" in info: parts.append("pass=" + (info["pass"][:1] + "***" if info["pass"] else "(none)"))
+    if "db" in info:   parts.append("db=" + str(info["db"]))
+    if "port" in info: parts.append("port=" + str(info["port"]))
+    print("  %-12s %s" % (name, "  ".join(parts)))
+'
       ;;
 
     show)
-      local svc="${1:-}"
-      [[ -n "$svc" ]] || die "Usage: devvm creds show <mysql|postgres|redis|grafana>"
-      local creds
+      svc="${1:-}"
+      [[ -n "$svc" ]] || die "Usage: devvm creds show <service>   ($CREDS_SERVICES)"
       creds=$(_creds_read) || die "Cannot read credentials."
-      echo "$creds" | python3 -c "
+      printf '%s' "$creds" | python3 -c '
 import json, sys
-c = json.load(sys.stdin)
-name = '$svc'
+c, name = json.load(sys.stdin), sys.argv[1]
 if name not in c:
-    print(f'Unknown service: {name}', file=sys.stderr); sys.exit(1)
-info = c[name]
-for k, v in info.items():
-    print(f'  {k:8s} {v}')
-"
+    sys.exit("Unknown service: " + name)
+for k, v in c[name].items():
+    print("  %-8s %s" % (k, v))
+' "$svc"
       ;;
 
     set)
-      local svc="${1:-}"
+      svc="${1:-}"
       shift 2>/dev/null || true
-      [[ -n "$svc" ]] || die "Usage: devvm creds set <mysql|postgres|redis|grafana> --user X --pass Y [--db Z]"
+      [[ -n "$svc" ]] || die "Usage: devvm creds set <service> [--user X] [--pass Y] [--db Z]   ($CREDS_SERVICES)"
 
-      local user="" pass="" db=""
+      local user="" pass="" db="" has_pass="0"
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --user) user="$2"; shift 2 ;;
-          --pass) pass="$2"; shift 2 ;;
-          --db)   db="$2"; shift 2 ;;
+          --user) user="${2:-}"; shift 2 ;;
+          --pass) pass="${2:-}"; has_pass="1"; shift 2 ;;
+          --db)   db="${2:-}"; shift 2 ;;
           *) die "Unknown flag: $1" ;;
         esac
       done
+      [[ -n "$user" || "$has_pass" == "1" || -n "$db" ]] || die "Provide --user, --pass, or --db"
 
-      [[ -n "$user" || -n "$pass" || -n "$db" ]] || die "Provide --user, --pass, or --db"
-
-      local creds
       creds=$(_creds_read) || die "Cannot read credentials."
-
-      # Update JSON
       local updated
-      updated=$(echo "$creds" | python3 -c "
+      updated=$(printf '%s' "$creds" | python3 -c '
 import json, sys
 c = json.load(sys.stdin)
-name = '$svc'
+name, user, has_pass, pw, db = sys.argv[1:6]
 if name not in c:
-    print(json.dumps(c)); sys.exit(0)
-if '$user': c[name]['user'] = '$user'
-if '$pass': c[name]['pass'] = '$pass'
-if '$db' and 'db' in c[name]: c[name]['db'] = '$db'
+    sys.exit(1)
+if user and "user" in c[name]: c[name]["user"] = user
+if has_pass == "1":            c[name]["pass"] = pw
+if db and "db" in c[name]:     c[name]["db"] = db
 print(json.dumps(c))
-")
-      _creds_write "$updated"
+' "$svc" "$user" "$has_pass" "$pass" "$db") || die "Unknown service: $svc (choose from: $CREDS_SERVICES)"
 
-      # Apply changes to actual services
-      case "$svc" in
-        mysql)
-          local u="${user:-dev}" p="${pass:-dev}"
-          vm_sudo mysql -u root -e "ALTER USER '${u}'@'%' IDENTIFIED BY '${p}';" 2>/dev/null || true
-          vm_sudo mysql -u root -e "FLUSH PRIVILEGES;" 2>/dev/null || true
-          ok "MySQL credentials updated."
-          ;;
-        postgres)
-          local u="${user:-dev}" p="${pass:-dev}"
-          vm_sudo bash -c "sudo -u postgres psql -c \"ALTER USER ${u} WITH PASSWORD '${p}';\"" 2>/dev/null || true
-          ok "PostgreSQL credentials updated."
-          ;;
-        redis)
-          if [[ -n "$pass" ]]; then
-            vm_sudo bash -c "sed -i 's/^# requirepass.*/requirepass $pass/' /etc/redis/redis.conf; sed -i 's/^requirepass.*/requirepass $pass/' /etc/redis/redis.conf"
-            vm_sudo systemctl restart redis-server 2>/dev/null || true
-            ok "Redis password updated."
-          fi
-          ;;
-        grafana)
-          ok "Grafana credentials updated in config. Restart Grafana to apply: devvm obs restart grafana"
-          ;;
-        minio)
-          # Rewrite /etc/default/minio in place, then restart
-          if [[ -n "$user" || -n "$pass" ]]; then
-            local set_u="${user:-}" set_p="${pass:-}"
-            vm_sudo bash -c '
-              [ -n "'"$set_u"'" ] && sed -i "s|^MINIO_ROOT_USER=.*|MINIO_ROOT_USER=\"'"$set_u"'\"|" /etc/default/minio
-              [ -n "'"$set_p"'" ] && sed -i "s|^MINIO_ROOT_PASSWORD=.*|MINIO_ROOT_PASSWORD=\"'"$set_p"'\"|" /etc/default/minio
-            ' 2>/dev/null || true
-            vm_sudo systemctl restart minio 2>/dev/null || true
-            ok "MinIO credentials updated and service restarted."
-          fi
-          ;;
-      esac
+      # Apply to the service first; only record it once the service accepted it.
+      _creds_apply "$svc" "$updated"
+      _creds_write "$updated"
       ;;
 
     reset)
-      local svc="${1:-}"
-      [[ -n "$svc" ]] || die "Usage: devvm creds reset <mysql|postgres|redis|grafana>"
-
-      local defaults='{"mysql":{"user":"dev","pass":"dev","host":"127.0.0.1","port":3306,"db":"devdb"},"postgres":{"user":"dev","pass":"dev","host":"127.0.0.1","port":5432,"db":"devdb"},"redis":{"pass":"","host":"127.0.0.1","port":6379},"grafana":{"user":"admin","pass":"admin","port":3000},"minio":{"user":"dev","pass":"devdevdev","host":"127.0.0.1","port":9000,"console":9001}}'
-
-      local creds
-      creds=$(_creds_read) || die "Cannot read credentials."
-
+      svc="${1:-}"
+      [[ -n "$svc" ]] || die "Usage: devvm creds reset <service>   ($CREDS_SERVICES)"
+      creds=$(_creds_read) || creds='{}'
       local updated
-      updated=$(python3 -c "
-import json
-c = json.loads('$creds')
-d = json.loads('$defaults')
-name = '$svc'
-if name in d: c[name] = d[name]
+      updated=$(printf '%s' "$creds" | python3 -c '
+import json, sys
+c, d, name = json.load(sys.stdin), json.loads(sys.argv[1]), sys.argv[2]
+if name not in d:
+    sys.exit(1)
+c[name] = d[name]
 print(json.dumps(c))
-")
+' "$CREDS_DEFAULTS" "$svc") || die "Unknown service: $svc (choose from: $CREDS_SERVICES)"
+      _creds_apply "$svc" "$updated"
       _creds_write "$updated"
-
-      # Apply reset
-      case "$svc" in
-        mysql)
-          vm_sudo mysql -u root -e "ALTER USER 'dev'@'%' IDENTIFIED BY 'dev'; FLUSH PRIVILEGES;" 2>/dev/null || true
-          ;;
-        postgres)
-          vm_sudo bash -c "sudo -u postgres psql -c \"ALTER USER dev WITH PASSWORD 'dev';\"" 2>/dev/null || true
-          ;;
-        redis)
-          vm_sudo bash -c "sed -i 's/^requirepass.*/# requirepass/' /etc/redis/redis.conf"
-          vm_sudo systemctl restart redis-server 2>/dev/null || true
-          ;;
-        minio)
-          vm_sudo bash -c '
-            sed -i "s|^MINIO_ROOT_USER=.*|MINIO_ROOT_USER=\"dev\"|" /etc/default/minio
-            sed -i "s|^MINIO_ROOT_PASSWORD=.*|MINIO_ROOT_PASSWORD=\"devdevdev\"|" /etc/default/minio
-          ' 2>/dev/null || true
-          vm_sudo systemctl restart minio 2>/dev/null || true
-          ;;
-      esac
       ok "$svc credentials reset to defaults."
       ;;
 
@@ -823,10 +890,10 @@ print(json.dumps(c))
       echo ""
       echo "  list                         Show all credentials (masked)"
       echo "  show <service>               Show full credentials"
-      echo "  set <service> --user X --pass Y [--db Z]"
+      echo "  set <service> [--user X] [--pass Y] [--db Z]"
       echo "  reset <service>              Reset to defaults"
       echo ""
-      echo "Services: mysql, postgres, redis, grafana, minio"
+      echo "Services: $CREDS_SERVICES"
       ;;
   esac
 }
@@ -838,14 +905,11 @@ _apps_read() {
 }
 
 _apps_write() {
-  local json_str="$1"
-  vm_sudo python3 -c "
-import json
-data = json.loads('''$json_str''')
-with open('$VM_CONFIG/apps.json', 'w') as f:
-    json.dump(data, f, indent=2)
-" 2>/dev/null
+  printf '%s' "$1" | python3 -m json.tool | vm_sudo tee "$VM_CONFIG/apps.json" >/dev/null
 }
+
+# App names become hostnames, systemd unit names and file names.
+_valid_app_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]]; }
 
 _app_start_cmd() {
   local app_type="$1" port="$2" path="$3" custom_cmd="${4:-}"
@@ -855,8 +919,8 @@ _app_start_cmd() {
     django)      echo "/usr/bin/python3 manage.py runserver 0.0.0.0:$port" ;;
     flask)       echo "/usr/bin/python3 -m flask run --host=0.0.0.0 --port=$port" ;;
     fastapi)     echo "/usr/local/bin/uvicorn main:app --host 0.0.0.0 --port $port" ;;
-    express)     echo "/usr/local/share/fnm/node-versions/v22.22.2/installation/bin/node app.js" ;;
-    nextjs)      echo "/usr/local/share/fnm/node-versions/v22.22.2/installation/bin/npx next dev -p $port" ;;
+    express)     echo "$NODE_BIN/node app.js" ;;
+    nextjs)      echo "$NODE_BIN/npx next dev -p $port" ;;
     spring-boot) echo "/usr/bin/java -jar *.jar --server.port=$port" ;;
     go)          echo "/usr/local/go/bin/go run ." ;;
     static)      echo "" ;; # Nginx serves directly
@@ -887,6 +951,8 @@ cmd_app() {
       done
 
       [[ -n "$name" ]] || die "Usage: devvm app add <name> --path <dir> --type <type> [--port N] [--cmd 'custom command']"
+      _valid_app_name "$name" || die "App name must be lowercase letters, digits and hyphens (it becomes NAME.dev.local)."
+      [[ -z "$port" || "$port" =~ ^[0-9]{2,5}$ ]] || die "--port must be a number."
       [[ -n "$path" ]] || die "Missing --path"
       [[ -n "$type" ]] || die "Missing --type (laravel|wordpress|django|flask|fastapi|express|nextjs|spring-boot|go|static|custom)"
 
@@ -894,7 +960,7 @@ cmd_app() {
       if [[ -z "$port" ]]; then
         local apps_json
         apps_json=$(_apps_read)
-        port=$(echo "$apps_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('next_port', 8001))")
+        port=$(printf '%s' "$apps_json" | _json_get 8001 next_port)
       fi
 
       info "Registering $name ($type) on port $port..."
@@ -916,7 +982,7 @@ ExecStart=$start_cmd
 Restart=always
 RestartSec=5
 Environment=PORT=$port
-Environment=PATH=/usr/local/share/fnm/node-versions/v22.22.2/installation/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$NODE_BIN:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 Environment=FLASK_APP=app.py
 
 [Install]
@@ -959,13 +1025,14 @@ NGXEOF"
       local apps_json
       apps_json=$(_apps_read)
       local updated
-      updated=$(echo "$apps_json" | python3 -c "
+      updated=$(printf '%s' "$apps_json" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-d['apps']['$name'] = {'path': '$path', 'type': '$type', 'port': $port}
-d['next_port'] = max(d.get('next_port', 8001), $port + 1)
+name, path, kind, port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+d.setdefault("apps", {})[name] = {"path": path, "type": kind, "port": port}
+d["next_port"] = max(d.get("next_port", 8001), port + 1)
 print(json.dumps(d))
-")
+' "$name" "$path" "$type" "$port")
       _apps_write "$updated"
 
       ok "$name registered and running."
@@ -976,6 +1043,7 @@ print(json.dumps(d))
     remove)
       local name="${1:-}"
       [[ -n "$name" ]] || die "Usage: devvm app remove <name>"
+      _valid_app_name "$name" || die "Not a valid app name: $name"
 
       vm_sudo systemctl stop "app-${name}" 2>/dev/null || true
       vm_sudo systemctl disable "app-${name}" 2>/dev/null || true
@@ -987,12 +1055,12 @@ print(json.dumps(d))
       local apps_json
       apps_json=$(_apps_read)
       local updated
-      updated=$(echo "$apps_json" | python3 -c "
+      updated=$(printf '%s' "$apps_json" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-d['apps'].pop('$name', None)
+d.get("apps", {}).pop(sys.argv[1], None)
 print(json.dumps(d))
-")
+' "$name")
       _apps_write "$updated"
 
       ok "$name removed."
@@ -1019,10 +1087,13 @@ d = json.load(sys.stdin)
 for name, info in d.get('apps', {}).items():
     print(f\"{name}|{info['type']}|{info['port']}|http://{name}.dev.local\")
 " | while IFS='|' read -r aname atype aport aurl; do
-        local st
-        st=$(svc_status "app-${aname}" 2>/dev/null)
-        local color="${G}"
-        [[ "$st" == "active" ]] || color="${R}"
+        local st color="${G}"
+        if [[ "$atype" == "static" ]]; then
+          st="nginx"
+        else
+          st=$(svc_status "app-${aname}" 2>/dev/null)
+          [[ "$st" == "active" ]] || color="${R}"
+        fi
         printf "  %-15s %-12s %-6s %-25s ${color}%s${N}\n" "$aname" "$atype" "$aport" "$aurl" "$st"
       done
       ;;
@@ -1051,6 +1122,7 @@ for name, info in d.get('apps', {}).items():
       done
 
       [[ -n "$name" ]] || die "Usage: devvm app create <name> --template <type>"
+      _valid_app_name "$name" || die "App name must be lowercase letters, digits and hyphens."
       [[ -n "$template" ]] || die "Missing --template (laravel|django|flask|fastapi|express|nextjs|go-web|static|wordpress)"
 
       local target_path="$HOME/projects/$name"
@@ -1066,17 +1138,18 @@ for name, info in d.get('apps', {}).items():
           vm bash -c "cd $target_path && python3 -m django startproject $name ." || die "Django scaffold failed"
           ;;
         nextjs)
-          vm bash -c "export PATH=/usr/local/share/fnm/node-versions/v22.22.2/installation/bin:\$PATH && cd $(dirname "$target_path") && npx create-next-app@latest $name --yes" || die "Next.js scaffold failed"
+          vm bash -c "export PATH=$NODE_BIN:\$PATH && cd $(dirname "$target_path") && npx create-next-app@latest $name --yes" || die "Next.js scaffold failed"
           ;;
         wordpress)
           vm bash -c "cd $target_path && curl -sO https://wordpress.org/latest.tar.gz && tar xzf latest.tar.gz --strip-components=1 && rm latest.tar.gz" || die "WordPress download failed"
           ;;
         flask|fastapi|express|go-web|static)
           # Copy built-in templates
-          local tpl_dir
-          tpl_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../provision/templates/$template"
+          local tpl_root tpl_dir
+          tpl_root=$(_resolve_root) || die "devvm support files not found. Set DEVVM_HOME or reinstall devvm."
+          tpl_dir="$tpl_root/provision/templates/$template"
           if [[ -d "$tpl_dir" ]]; then
-            cp -r "$tpl_dir"/* "$target_path/"
+            cp -R "$tpl_dir"/* "$target_path/"
             # Replace APP_NAME placeholder
             find "$target_path" -type f -exec sed -i '' "s/APP_NAME/$name/g" {} \; 2>/dev/null || true
           else
@@ -1084,7 +1157,7 @@ for name, info in d.get('apps', {}).items():
           fi
           # Install deps for node templates
           if [[ "$template" == "express" ]]; then
-            vm bash -c "export PATH=/usr/local/share/fnm/node-versions/v22.22.2/installation/bin:\$PATH && cd $target_path && npm install" 2>/dev/null || true
+            vm bash -c "export PATH=$NODE_BIN:\$PATH && cd $target_path && npm install" 2>/dev/null || true
           fi
           ;;
         *)
@@ -1169,39 +1242,106 @@ cmd_version() {
   echo "devvm $VERSION"
 }
 
-# ── Upgrade ───────────────────────────────────────────────────────────────────
-# Non-destructive sync of provision/observability/systemd from host into VM,
-# plus delta installers. Safe to run on a live VM — does not restart mysql,
-# postgres, redis, nginx, or apps. Prometheus is live-reloaded (no downtime).
+# ── Versions ────────────────────────────────────────────────────────────────────
+# Pinned (provision/versions.env) vs installed, for everything devvm manages.
+
+cmd_versions() {
+  ensure_running
+  vm_sudo test -f "$VM_TARGET/provision/versions.sh" 2>/dev/null \
+    || die "This VM predates 'devvm versions'. Run 'devvm upgrade' first."
+  local color=0
+  [[ -t 1 ]] && color=1
+  echo -e "${B}DevVM${N} v${VERSION}  ${D}(VM: $VM_NAME, files: v$(_vm_version))${N}"
+  vm_sudo env DEVVM_COLOR="$color" bash "$VM_TARGET/provision/versions.sh"
+}
+
+# ── Backup ──────────────────────────────────────────────────────────────────────
+# Dumps MySQL, PostgreSQL and Redis. Default destination is inside the VM;
+# --to <dir> writes under your Mac home instead, which survives `devvm destroy`.
+
+cmd_backup() {
+  ensure_running
+  local what="all" dest=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      all|mysql|postgres|redis) what="$1"; shift ;;
+      --to) dest="${2:-}"; [[ -n "$dest" ]] || die "--to needs a directory"; shift 2 ;;
+      *) die "Usage: devvm backup [all|mysql|postgres|redis] [--to <dir on Mac>]" ;;
+    esac
+  done
+
+  vm_sudo test -f "$VM_TARGET/provision/backup.sh" 2>/dev/null \
+    || die "This VM predates 'devvm backup'. Run 'devvm upgrade' first."
+
+  if [[ -n "$dest" ]]; then
+    mkdir -p "$dest" || die "Cannot create $dest"
+    dest="$(cd "$dest" && pwd)"
+    [[ "$dest" == "$HOME"/* ]] || die "--to must be under $HOME (that is what the VM can see)."
+    vm_sudo bash "$VM_TARGET/provision/backup.sh" "$what" "$dest"
+  else
+    vm_sudo bash "$VM_TARGET/provision/backup.sh" "$what"
+  fi
+}
+
+# ── Upgrade ─────────────────────────────────────────────────────────────────────
+# devvm upgrade              push files + run pending provision/upgrades/*.sh
+# devvm upgrade <component>  push files + bring one component to versions.env
+#
+# The full upgrade never restarts mysql, postgres, redis, nginx or apps and
+# never changes an installed version. A component upgrade touches only that
+# component; database package upgrades take a backup first.
+
+readonly UPGRADE_COMPONENTS="node go rust java languages | mysql postgres redis php python nginx docker | minio adminer obs exporters tools renderer"
+
+# Maps a component to the script (and args) run inside the VM.
+_component_script() {
+  case "$1" in
+    languages)                    echo "install-languages.sh" ;;
+    node|go|rust|java)            echo "install-languages.sh $1" ;;
+    mysql|postgres|redis|php|python|nginx|docker)
+                                  echo "upgrade-packages.sh $1" ;;
+    obs|observability)            echo "install-observability.sh" ;;
+    renderer|shortgen-renderer)   echo "install-shortgen-renderer.sh" ;;
+    minio|adminer|exporters|tools|databases)
+                                  echo "install-$1.sh" ;;
+    *) return 1 ;;
+  esac
+}
 
 cmd_upgrade() {
   ensure_running
 
-  local component="" check="false" force="false"
+  local component="" check="false" force="false" backup="true"
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --check) check="true"; shift ;;
-      --force) force="true"; shift ;;
+      --check)     check="true"; shift ;;
+      --force)     force="true"; shift ;;
+      --no-backup) backup="false"; shift ;;
       -*) die "Unknown flag: $1" ;;
       *)  component="$1"; shift ;;
     esac
   done
 
   local project_root
-  project_root=$(_resolve_root) || die "Provision scripts not found. Reinstall devvm."
+  project_root=$(_resolve_root) || die "devvm support files not found. Set DEVVM_HOME or reinstall devvm."
 
   # Refuse if VM was never provisioned
   if ! vm_sudo test -d "$VM_TARGET/provision" 2>/dev/null; then
     die "VM not provisioned. Run 'devvm init' first."
   fi
 
-  local mac_ver vm_ver
+  local mac_ver vm_ver script=""
   mac_ver="$VERSION"
   vm_ver=$(_vm_version)
 
+  if [[ -n "$component" ]]; then
+    script=$(_component_script "$component") \
+      || die "Unknown component: $component\nComponents: $UPGRADE_COMPONENTS"
+  fi
+
   # No-op shortcut for full upgrade when already in sync
   if [[ -z "$component" && "$mac_ver" == "$vm_ver" && "$force" != "true" ]]; then
-    ok "Already in sync (v$mac_ver). Use --force to re-run."
+    ok "Already in sync (v$mac_ver). Use --force to re-push files."
     return
   fi
 
@@ -1216,21 +1356,20 @@ cmd_upgrade() {
     echo ""
     echo "  Would push: provision/  observability/  systemd/  verify.sh"
     if [[ -n "$component" ]]; then
-      echo "  Would run:  provision/install-${component}.sh"
+      case "$component" in
+        mysql|postgres) [[ "$backup" == "true" ]] && echo "  Would run:  provision/backup.sh $component" ;;
+      esac
+      echo "  Would run:  provision/$script"
     else
       echo "  Would apply delta scripts in provision/upgrades/ where:"
       echo "    $vm_ver < script_version <= $mac_ver"
-      local upd="$project_root/provision/upgrades"
-      if [[ -d "$upd" ]]; then
-        local f
-        for f in $(ls "$upd"/*.sh 2>/dev/null | sort -V); do
-          local up_ver
-          up_ver=$(basename "$f" .sh)
-          if _ver_lt "$vm_ver" "$up_ver" && ! _ver_lt "$mac_ver" "$up_ver"; then
-            echo "    + $up_ver"
-          fi
-        done
-      fi
+      local f up_ver
+      while IFS= read -r f; do
+        up_ver=$(basename "$f" .sh)
+        if _ver_lt "$vm_ver" "$up_ver" && ! _ver_lt "$mac_ver" "$up_ver"; then
+          echo "    + $up_ver"
+        fi
+      done < <(find "$project_root/provision/upgrades" -name '*.sh' 2>/dev/null | sort -V)
     fi
     echo ""
     echo "  (--check: no changes made)"
@@ -1241,27 +1380,33 @@ cmd_upgrade() {
   _push_files "$project_root"
 
   if [[ -n "$component" ]]; then
-    local script="$VM_TARGET/provision/install-${component}.sh"
-    vm_sudo test -f "$script" || die "No installer for component: $component (looked at $script)"
-    info "Running install-${component}.sh..."
-    vm_sudo bash "$script"
-  else
-    local upd="$VM_TARGET/provision/upgrades"
-    if vm_sudo test -d "$upd" 2>/dev/null; then
-      local applied=0
-      local f up_ver
-      for f in $(vm_sudo bash -c "ls $upd/*.sh 2>/dev/null | sort -V" 2>/dev/null); do
-        up_ver=$(basename "$f" .sh)
-        if _ver_lt "$vm_ver" "$up_ver" && ! _ver_lt "$mac_ver" "$up_ver"; then
-          info "Applying delta: $up_ver"
-          vm_sudo bash "$f"
-          applied=$((applied + 1))
+    case "$component" in
+      mysql|postgres)
+        if [[ "$backup" == "true" ]]; then
+          info "Backing up $component first..."
+          vm_sudo bash "$VM_TARGET/provision/backup.sh" "$component" || die "Backup failed — nothing was upgraded."
         fi
-      done
-      [[ "$applied" == "0" && "$force" != "true" ]] && info "No delta scripts to apply."
-    fi
-    _set_vm_version
+        ;;
+    esac
+    info "Running $script..."
+    # shellcheck disable=SC2086  # script may carry an argument
+    vm_sudo bash "$VM_TARGET/provision/"$script
+    ok "$component is up to date. See: devvm versions"
+    return
   fi
+
+  local upd="$VM_TARGET/provision/upgrades" applied=0 f up_ver
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    up_ver=$(basename "$f" .sh)
+    if _ver_lt "$vm_ver" "$up_ver" && ! _ver_lt "$mac_ver" "$up_ver"; then
+      info "Applying delta: $up_ver"
+      vm_sudo bash "$f" </dev/null
+      applied=$((applied + 1))
+    fi
+  done < <(vm_sudo bash -c "ls $upd/*.sh 2>/dev/null | sort -V" 2>/dev/null)
+  [[ "$applied" == "0" ]] && info "No delta scripts to apply."
+  _set_vm_version
 
   ok "Upgrade complete."
   echo ""
@@ -1279,7 +1424,10 @@ ${B}USAGE${N}
 
 ${B}MACHINE${N}
   init                     Create VM and install everything (~5 min)
-  upgrade [component]      Sync VM with current devvm version (non-destructive)
+  upgrade                  Sync VM with this devvm version (non-destructive)
+  upgrade <component>      Bring one component to the version in versions.env
+  versions                 Pinned vs installed versions
+  backup [db] [--to dir]   Dump MySQL, PostgreSQL and Redis
   destroy                  Delete VM permanently
 
 ${B}CONTROL${N}  ${D}— no target = whole VM, with target = just that stack${N}
@@ -1289,8 +1437,13 @@ ${B}CONTROL${N}  ${D}— no target = whole VM, with target = just that stack${N}
   reset [target]           Rebuild VM or reset a stack to defaults
   logs <target>            Tail logs for a stack or app
 
-  ${D}Targets: mysql, postgres, redis, nginx, minio, grafana, prometheus,
-  loki, tempo, cadvisor, obs, or any app name${N}
+  ${D}Targets: mysql, postgres, redis, nginx, minio, adminer, renderer, grafana,
+  prometheus, loki, tempo, promtail, cadvisor, obs, or any app name${N}
+
+  ${D}Upgrade components:
+    pinned in versions.env   node go rust java languages minio adminer obs
+                             exporters tools renderer
+    newest apt packages      mysql postgres redis php python nginx docker${N}
 
 ${B}APPS${N}
   app add <name>           Register app  (--path, --type, [--port])
@@ -1316,12 +1469,12 @@ ${B}VM ACCESS${N}
   ssh [command]            Shell into VM, or run one command
   run <cmd>                Run command as user
   exec <cmd>               Run command as root
-  open <ui>                Open web UI (grafana|adminer|prometheus|minio)
+  open <ui>                Open web UI (grafana|adminer|prometheus|loki|tempo|minio)
 
 ${B}INFO${N}
   status                   Show languages, databases, observability, apps
   ports                    Port map
-  verify                   Health check (40 checks)
+  verify                   Health check
   version                  Show version
   help                     This help
 
@@ -1329,7 +1482,10 @@ ${B}EXAMPLES${N}
   devvm init                            Create and provision
   devvm upgrade                         Sync VM after 'brew upgrade devvm'
   devvm upgrade --check                 Show what an upgrade would change
-  devvm upgrade minio                   Install/refresh just MinIO
+  devvm versions                        What is pinned, what is installed
+  devvm upgrade go                      Apply GO_VERSION from versions.env
+  devvm upgrade postgres                Backup, then newest PostgreSQL packages
+  devvm backup --to ~/Backups/devvm     Dump databases to the Mac
   devvm stop mysql                      Stop just MySQL
   devvm restart grafana                 Restart Grafana
   devvm logs redis                      Tail Redis logs
@@ -1353,6 +1509,8 @@ main() {
   case "$cmd" in
     init)                 cmd_init "$@" ;;
     upgrade)              cmd_upgrade "$@" ;;
+    versions)             cmd_versions ;;
+    backup)               cmd_backup "$@" ;;
     start|up)             cmd_start "$@" ;;
     stop|down)            cmd_stop "$@" ;;
     restart)              cmd_restart "$@" ;;
@@ -1378,4 +1536,7 @@ main() {
   esac
 }
 
-main "$@"
+# Sourced by tests/smoke.sh to exercise helpers without running a command.
+if [[ "${DEVVM_SOURCE_ONLY:-0}" != "1" ]]; then
+  main "$@"
+fi

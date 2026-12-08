@@ -4,6 +4,9 @@ _devvm() {
   local -a commands
   commands=(
     'init:Create VM and install everything'
+    'upgrade:Sync VM with this devvm version, or upgrade one component'
+    'versions:Show pinned vs installed versions'
+    'backup:Dump MySQL, PostgreSQL and Redis'
     'start:Start VM or a specific stack'
     'stop:Stop VM or a specific stack'
     'restart:Restart VM or a specific stack'
@@ -36,22 +39,28 @@ _devvm() {
     args)
       case "${words[1]}" in
         start|stop|restart|reset|logs)
-          _values 'stack' mysql postgres redis nginx grafana prometheus loki tempo promtail cadvisor obs
+          _values 'stack' mysql postgres redis minio nginx adminer renderer grafana prometheus loki tempo promtail cadvisor obs
+          ;;
+        upgrade)
+          _values 'component' node go rust java languages mysql postgres redis php python nginx docker minio adminer obs exporters tools renderer --check --force --no-backup
+          ;;
+        backup)
+          _values 'what' all mysql postgres redis --to
           ;;
         debug)
           _values 'language' python node php go java
           ;;
         db)
-          _values 'database' mysql psql redis
+          _values 'database' mysql psql redis minio
           ;;
         open)
-          _values 'ui' grafana adminer prometheus loki tempo
+          _values 'ui' grafana adminer prometheus loki tempo minio
           ;;
         creds)
           _values 'action' list show set reset
           ;;
         app)
-          _values 'action' add remove list create
+          _values 'action' add remove list create start stop restart logs
           ;;
       esac
       ;;
