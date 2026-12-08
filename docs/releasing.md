@@ -1,130 +1,78 @@
 # Releasing
 
-How to push code changes and publish a new Homebrew release.
+devvm ships through a Homebrew tap. A release is: a version bump and tag in
+this repo, then a new `url` + `sha256` in the tap's formula.
 
-## 1. Make Changes
+| What | Where |
+|------|-------|
+| Source | `~/Developer/personal/dev-vm` → [indranandjha1993/devvm](https://github.com/indranandjha1993/devvm) |
+| Tap | `~/Developer/personal/homebrew-tap` → [indranandjha1993/homebrew-tap](https://github.com/indranandjha1993/homebrew-tap) |
+| Formula | `Formula/devvm.rb` in the tap (the only copy) |
+| Version | `readonly VERSION="X.Y.Z"` near the top of `cli/dev` |
+| Brew's clone of the tap | `$(brew --repository)/Library/Taps/indranandjha1993/homebrew-tap` |
+| Installed files | `$(brew --prefix)/bin/devvm`, `$(brew --prefix)/share/devvm/` |
 
-```bash
-cd ~/Developer/personal/dev-vm
-
-# Edit code
-vim cli/dev
-
-# Test locally
-./cli/dev help
-./cli/dev status
-./cli/dev verify
-```
-
-## 2. Commit and Push
+## 1. Make and test the change
 
 ```bash
-git add -A
-git commit -m "Description of changes"
-git push origin main
+make lint test                           # shellcheck + offline tests
+./cli/dev help                           # run the checkout directly
+DEVVM_VM=scratch ./cli/dev init          # optional: fresh throwaway VM
 ```
 
-## 3. Bump Version
+If VMs that are already provisioned need a step to catch up (install something
+new, migrate a config), add `provision/upgrades/X.Y.Z.sh`. `devvm upgrade` runs
+every delta newer than the VM's recorded version, in order. Deltas must be
+idempotent and must not restart databases.
 
-Update the version in `cli/dev`:
+Commit as usual and push.
+
+## 2. Release
 
 ```bash
-# Line 6 in cli/dev
-readonly VERSION="X.Y.Z"
+make release VERSION=X.Y.Z               # or: scripts/release.sh X.Y.Z --dry-run
 ```
 
-Commit:
+The script checks that both repos are clean and tests pass, bumps `VERSION` if
+needed, tags and pushes, downloads the tag tarball for its checksum, then
+updates, commits and pushes the formula.
+
+## 3. Upgrade
 
 ```bash
-git add cli/dev
-git commit -m "Bump to vX.Y.Z"
-git push origin main
+brew update && brew upgrade devvm
+devvm upgrade                            # sync the VM (non-destructive)
 ```
 
-## 4. Create a Tag
+If brew does not see the new version, its clone of the tap is stale:
 
 ```bash
-git tag vX.Y.Z
-git push origin vX.Y.Z
+git -C "$(brew --repository)/Library/Taps/indranandjha1993/homebrew-tap" pull
 ```
 
-## 5. Get the New SHA
+## Doing it by hand
+
+What the script does, for when it cannot run:
 
 ```bash
-curl -sL "https://github.com/indranandjha1993/devvm/archive/refs/tags/vX.Y.Z.tar.gz" | shasum -a 256
-```
-
-Copy the hash output.
-
-## 6. Update Homebrew Formula
-
-```bash
-cd ~/Developer/personal/homebrew-tap
-```
-
-Edit `Formula/devvm.rb` — update **two** fields:
-
-```ruby
-url "https://github.com/indranandjha1993/devvm/archive/refs/tags/vX.Y.Z.tar.gz"
-sha256 "PASTE_NEW_SHA_HERE"
-```
-
-Commit and push:
-
-```bash
-git add Formula/devvm.rb
-git commit -m "Update devvm to vX.Y.Z"
-git push origin main
-```
-
-## 7. Users Upgrade
-
-```bash
-# Users update their local tap and upgrade
-brew update
-brew upgrade devvm
-
-# Or force reinstall
-brew reinstall devvm
-```
-
-If `brew update` doesn't pick up the tap change:
-
-```bash
-cd /opt/homebrew/Library/Taps/indranandjha1993/homebrew-tap
-git pull origin main
-brew reinstall devvm
-```
-
-## Quick Reference (Copy-Paste)
-
-Replace `X.Y.Z` with your version:
-
-```bash
-# In dev-vm repo
-vim cli/dev                    # bump VERSION="X.Y.Z"
-git add -A && git commit -m "Bump to vX.Y.Z"
-git push origin main
+# in dev-vm
+sed -i '' 's/^readonly VERSION=".*"/readonly VERSION="X.Y.Z"/' cli/dev
+git commit -am "Bump to vX.Y.Z" && git push origin main
 git tag vX.Y.Z && git push origin vX.Y.Z
 
-# Get SHA
-SHA=$(curl -sL "https://github.com/indranandjha1993/devvm/archive/refs/tags/vX.Y.Z.tar.gz" | shasum -a 256 | awk '{print $1}')
-echo $SHA
+SHA=$(curl -sL https://github.com/indranandjha1993/devvm/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256 | awk '{print $1}')
 
-# In homebrew-tap repo
-cd ~/Developer/personal/homebrew-tap
-sed -i '' "s|/v[0-9]*\.[0-9]*\.[0-9]*\.tar|/vX.Y.Z.tar|" Formula/devvm.rb
-sed -i '' "s/sha256 \".*\"/sha256 \"$SHA\"/" Formula/devvm.rb
-git add -A && git commit -m "Update devvm to vX.Y.Z"
-git push origin main
+# in homebrew-tap
+git pull
+sed -i '' -E "s|/tags/v[0-9.]+\.tar\.gz|/tags/vX.Y.Z.tar.gz|; s|sha256 \".*\"|sha256 \"$SHA\"|" Formula/devvm.rb
+git commit -am "Update devvm to vX.Y.Z" && git push origin main
 ```
 
-## File Locations
+## When the formula itself must change
 
-| What | Path |
-|------|------|
-| CLI source | `~/Developer/personal/dev-vm/cli/dev` |
-| Version line | `cli/dev` line 6: `readonly VERSION="X.Y.Z"` |
-| Homebrew formula | `~/Developer/personal/homebrew-tap/Formula/devvm.rb` (the only copy — edit it there) |
-| Local tap cache | `/opt/homebrew/Library/Taps/indranandjha1993/homebrew-tap/` |
-| Installed binary | `/opt/homebrew/bin/devvm` |
+The formula installs `cli/dev` as `devvm`, and `cloud-init/`, `provision/`,
+`observability/`, `systemd/`, `vscode/`, `docs/` and `verify.sh` into
+`share/devvm`. Adding a new top-level directory that the CLI needs at runtime
+means adding a line to `def install` in the formula (and to `install` in the
+`Makefile`) in the same release. Files inside the existing directories need
+nothing.

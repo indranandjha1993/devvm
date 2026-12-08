@@ -32,7 +32,7 @@ Your app is live at `http://myapi.dev.local` with Nginx, systemd, and Grafana me
 
 | Category | What you get |
 |----------|-------------|
-| [**Languages**](docs/languages.md) | Node.js 22, Python 3.13, PHP 8.4, Go 1.22, Rust, Java 21 |
+| [**Languages**](docs/languages.md) | Node.js, Python, PHP, Go, Rust, Java — versions pinned in [`versions.env`](provision/versions.env) |
 | [**Databases**](docs/databases.md) | MySQL :3306, PostgreSQL :5432, Redis :6379, MinIO :9000/:9001, Adminer :8080 |
 | [**Observability**](docs/observability.md) | Grafana :3000, Prometheus :9090, Loki :3100, Tempo :3200 — 9 dashboards |
 | [**App Hosting**](docs/apps.md) | Nginx reverse proxy — each app gets `appname.dev.local` |
@@ -49,15 +49,16 @@ brew install devvm
 **From source**
 ```bash
 git clone https://github.com/indranandjha1993/devvm.git
-cd dev-vm
+cd devvm
 sudo make install
 ```
 
 **Development**
 ```bash
 git clone https://github.com/indranandjha1993/devvm.git
-cd dev-vm
-sudo make link
+cd devvm
+sudo make link        # runs the checkout; edits take effect immediately
+make lint test
 ```
 
 Requires [OrbStack](https://orbstack.dev) (free for personal use): `brew install orbstack`
@@ -71,11 +72,18 @@ Full reference: [docs/cli.md](docs/cli.md)
 ```bash
 # Lifecycle
 devvm init                     # Create VM and install everything
+devvm upgrade                  # Sync VM after 'brew upgrade devvm' (non-destructive)
 devvm start [stack]            # Start VM or a specific stack
 devvm stop [stack]             # Stop VM or a specific stack
 devvm restart [stack]          # Restart VM or a specific stack
 devvm reset [stack]            # Rebuild VM or reset a stack
 devvm destroy                  # Delete VM permanently
+
+# Versions and upgrades
+devvm versions                 # Pinned vs installed
+devvm upgrade go               # Apply GO_VERSION from provision/versions.env
+devvm upgrade postgres         # Backup, then newest PostgreSQL packages
+devvm backup --to ~/Backups    # Dump databases to the Mac
 
 # Logs
 devvm logs mysql               # Tail any stack's logs
@@ -125,7 +133,22 @@ devvm verify                   # Health check
 | [App Hosting](docs/apps.md) | Register, scaffold, and manage apps with Nginx |
 | [Debugging](docs/debugging.md) | Remote debuggers for all languages with VS Code |
 | [CLI Reference](docs/cli.md) | All commands |
+| [Upgrading](docs/upgrading.md) | Change a language, database or image version; backups |
 | [Releasing](docs/releasing.md) | Push code, tag, update Homebrew |
+
+## Upgrading versions
+
+Every pinned version is one line in [`provision/versions.env`](provision/versions.env):
+
+```bash
+devvm versions                 # see what is pinned and what is installed
+# edit GO_VERSION=... (or put it in ~/.config/devvm/versions.env)
+devvm upgrade go
+```
+
+MySQL, PostgreSQL, Redis, PHP and Python come from Ubuntu's packages:
+`devvm upgrade postgres` takes a backup and applies the newest ones. Nothing
+here touches your data. Details: [docs/upgrading.md](docs/upgrading.md).
 
 ## Troubleshooting
 

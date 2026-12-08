@@ -11,6 +11,22 @@
 | `devvm reset` | Destroy and rebuild from scratch |
 | `devvm destroy` | Delete VM permanently |
 
+## Versions, Upgrades, Backups
+
+| Command | Description |
+|---------|-------------|
+| `devvm versions` | Pinned (`provision/versions.env`) vs installed |
+| `devvm upgrade` | Sync the VM with this devvm version — run after `brew upgrade devvm` |
+| `devvm upgrade <component>` | Bring one component to its pinned version |
+| `devvm upgrade --check [component]` | Show the plan, change nothing |
+| `devvm backup [all\|mysql\|postgres\|redis]` | Dump databases to `/var/backups/devvm` in the VM |
+| `devvm backup --to <dir>` | Dump to a directory on the Mac |
+
+**Components pinned in `versions.env`**: `node`, `go`, `rust`, `java`, `languages`, `minio`, `adminer`, `obs`, `exporters`, `tools`, `renderer`.
+**Components from apt** (newest packages; databases are backed up first): `mysql`, `postgres`, `redis`, `php`, `python`, `nginx`, `docker`.
+
+See [Upgrading](upgrading.md).
+
 ## Stack Control
 
 All lifecycle commands accept a target to operate on a single stack:
@@ -23,7 +39,7 @@ devvm logs prometheus
 devvm reset postgres           # resets credentials to defaults
 ```
 
-**Available targets**: `mysql`, `postgres`, `redis`, `nginx`, `grafana`, `prometheus`, `loki`, `tempo`, `promtail`, `cadvisor`, `obs` (all observability), or any registered app name.
+**Available targets**: `mysql`, `postgres`, `redis`, `minio`, `nginx`, `adminer`, `renderer`, `grafana`, `prometheus`, `loki`, `tempo`, `promtail`, `cadvisor`, `obs` (all observability), or any registered app name.
 
 ## Applications
 
@@ -41,6 +57,7 @@ devvm reset postgres           # resets credentials to defaults
 | `devvm db mysql` | MySQL shell |
 | `devvm db psql` | PostgreSQL shell |
 | `devvm db redis` | Redis CLI |
+| `devvm db minio <args>` | MinIO client (`mc`) with alias `local` |
 
 ## Credentials
 
@@ -83,9 +100,19 @@ devvm reset postgres           # resets credentials to defaults
 
 ## Shell Completions
 
+Homebrew installs both automatically. With `make install`:
+
 **Bash** — add to `~/.bashrc`:
 ```bash
 source /usr/local/etc/bash_completion.d/devvm
 ```
 
-**Zsh** — completions are installed to `/usr/local/share/zsh/site-functions/_devvm` automatically.
+**Zsh** — installed to `/usr/local/share/zsh/site-functions/_devvm`.
+
+## Environment
+
+| Variable | Purpose |
+|----------|---------|
+| `DEVVM_VM` | VM to operate on (default `dev`). `DEVVM_VM=scratch devvm init` makes a throwaway VM. |
+| `DEVVM_HOME` | Directory holding `provision/`, `cloud-init/`, … if not installed in the usual place |
+| `DEVVM_VERSIONS` | Per-machine version pins (default `~/.config/devvm/versions.env`) |

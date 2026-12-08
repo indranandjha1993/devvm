@@ -13,7 +13,7 @@ DevVM runs a full Grafana LGTM stack for metrics, logs, and traces.
 | Promtail | — | Ships logs to Loki |
 | cAdvisor | 8081 | Container and service metrics |
 
-All run as Docker containers managed by docker-compose.
+All run as Docker containers managed by docker-compose. Image tags are pinned in [`provision/versions.env`](../provision/versions.env); change one and run `devvm upgrade obs` — containers are recreated, data volumes are kept.
 
 ## Open Grafana
 

@@ -2,6 +2,8 @@
 
 DevVM comes with six language runtimes pre-installed. All are available system-wide inside the VM.
 
+Node, Go, Java and Rust versions are pinned in [`provision/versions.env`](../provision/versions.env); Python and PHP follow Ubuntu's packages. To change one, see [Upgrading](upgrading.md). `devvm versions` shows what is installed.
+
 ## Node.js 22
 
 Installed via [fnm](https://github.com/Schniz/fnm) (Fast Node Manager).
@@ -14,7 +16,9 @@ devvm run pnpm --version
 
 **Included**: pnpm, TypeScript, tsx
 
-**Switch versions**:
+**Change the default version**: set `NODE_VERSION` in `versions.env`, then `devvm upgrade node`.
+
+**Use another version in one shell**:
 ```bash
 devvm ssh
 fnm install 20
@@ -82,7 +86,7 @@ composer create-project laravel/laravel mysite
 
 ## Go 1.22
 
-Installed from the official tarball.
+Installed from the official tarball. Set `GO_VERSION` in `versions.env`, then `devvm upgrade go`.
 
 ```bash
 devvm run go version           # go1.22.5
@@ -125,7 +129,7 @@ cargo run
 
 ## Java 21
 
-OpenJDK 21 from Ubuntu packages.
+OpenJDK from Ubuntu packages. `JAVA_VERSION` in `versions.env` picks the major; `devvm upgrade java` installs it and makes it the default.
 
 ```bash
 devvm run java --version       # 21.0.10

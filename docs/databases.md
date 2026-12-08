@@ -190,4 +190,26 @@ devvm creds set minio --pass NewSecret8  # MinIO requires ≥ 8 chars
 devvm creds reset mysql                  # back to dev/dev
 ```
 
-Changing credentials updates the actual database user, exporter configs, and the stored config. The `devvm db` command automatically uses the current credentials.
+Changing credentials updates the database account first and the stored config only if that succeeded. A new `--user` is created if it does not exist; a new `--db` likewise. The PostgreSQL metrics exporter is switched to the new login. `devvm db` always uses the current credentials.
+
+User and database names are limited to letters, digits and underscores. Redis and MinIO secrets are limited to letters, digits and `. _ @ % + = : , -` because they are written into config files.
+
+## Backups
+
+```bash
+devvm backup                          # MySQL + PostgreSQL + Redis -> /var/backups/devvm/<timestamp>/
+devvm backup postgres                 # just one
+devvm backup --to ~/Backups/devvm     # onto the Mac; survives `devvm destroy`
+```
+
+Restore steps are written next to each backup in `RESTORE.txt`. See [Upgrading](upgrading.md#backups).
+
+## Upgrading a database
+
+```bash
+devvm upgrade postgres                # backup, then newest PostgreSQL packages for the installed major
+devvm upgrade mysql
+devvm upgrade redis
+```
+
+Major-version moves are a manual migration: [Upgrading](upgrading.md#moving-to-a-new-major-version).
